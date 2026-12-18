@@ -1,27 +1,175 @@
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+
+import sqlite3
+import json
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
 from telegram.ext import (
-    Application,
+    ApplicationBuilder,
     CommandHandler,
     CallbackQueryHandler,
-    ContextTypes,
+    ContextTypes
 )
 
-TOKEN = "9148866946:AAGowsEld-SSuvXYtYKIPjXKNsVrHMeOrkQ"
+# =========================
+# НАСТРОЙКИ
+# =========================
 
-HOURS = list(range(24))
+BOT_TOKEN = "ВСТАВЬ_СЮДА_ТОКЕН_БОТА"
+
+DB_NAME = "standoff_bot.db"
+
+# Казахстан: UTC+5
+KZ_TIME = timezone(timedelta(hours=5))
 
 
-def create_keyboard(selected):
+# =========================
+# БАЗА ДАННЫХ
+# =========================
+
+def db():
+    return sqlite3.connect(DB_NAME)
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                game_nick TEXT DEFAULT ''
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pairs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE,
+                user1 INTEGER,
+                user2 INTEGER
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schedules (
+                user_id INTEGER,
+                day TEXT,
+                hours TEXT,
+                done INTEGER DEFAULT 0,
+                PRIMARY KEY (user_id, day)
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS notifications (
+                pair_id INTEGER,
+                day TEXT,
+                hours TEXT,
+                UNIQUE(pair_id, day, hours)
+            )
+        """)
+
+
+def today():
+    return datetime.now(KZ_TIME).strftime("%Y-%m-%d")
+
+
+def register_user(user):
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO users (user_id, username)
+            VALUES (?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET username = excluded.username
+        """, (user.id, user.username or ""))
+
+
+def get_nick(user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT game_nick FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+    return row[0] if row else ""
+
+
+def get_pair(user_id):
+    with db() as conn:
+        return conn.execute("""
+            SELECT id, code, user1, user2
+            FROM pairs
+            WHERE user1 = ? OR user2 = ?
+            LIMIT 1
+        """, (user_id, user_id)).fetchone()
+
+
+def get_schedule(user_id):
+    with db() as conn:
+        row = conn.execute("""
+            SELECT hours, done
+            FROM schedules
+            WHERE user_id = ? AND day = ?
+        """, (user_id, today())).fetchone()
+
+    if row:
+        return json.loads(row[0]), row[1]
+
+    return [], 0
+
+
+# =========================
+# КЛАВИАТУРЫ
+# =========================
+
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "Моё расписание",
+                callback_data="schedule"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Создать код пары",
+                callback_data="create_pair"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Мой профиль",
+                callback_data="profile"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "Помощь",
+                callback_data="help"
+            )
+        ]
+    ])
+
+
+def schedule_keyboard(hours):
     keyboard = []
 
     for i in range(0, 24, 4):
         row = []
 
-        for hour in HOURS[i:i + 4]:
-            mark = "✅" if hour in selected else "⬜️"
+        for hour in range(i, i + 4):
+            selected = hour in hours
+
+            symbol = "🟢" if selected else "⚪"
+
             row.append(
                 InlineKeyboardButton(
-                    f"{mark} {hour:02d}:00",
+                    f"{symbol} {hour:02d}:00",
                     callback_data=f"hour:{hour}"
                 )
             )
@@ -29,70 +177,465 @@ def create_keyboard(selected):
         keyboard.append(row)
 
     keyboard.append([
-        InlineKeyboardButton("Готово", callback_data="done")
+        InlineKeyboardButton(
+            "✅ Готово",
+            callback_data="done"
+        )
     ])
 
     return InlineKeyboardMarkup(keyboard)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["selected"] = set()
+# =========================
+# СТАРТ
+# =========================
+
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user = update.effective_user
+    register_user(user)
 
     await update.message.reply_text(
-        "Когда ты сегодня свободен для Standoff 2?\n\n"
-        "Выбери все подходящие часы:",
-        reply_markup=create_keyboard(set())
+        "Добро пожаловать в Standoff 2 Team Bot!\n\n"
+        "Здесь ты можешь найти напарника "
+        "с подходящим расписанием.\n\n"
+        "Сначала укажи игровой ник командой:\n"
+        "/nick ТВОЙ_НИК",
+        reply_markup=main_keyboard()
     )
 
 
-async def button_handler(
+# =========================
+# ИГРОВОЙ НИК
+# =========================
+
+async def nick(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user_id = update.effective_user.id
+
+    if not context.args:
+        await update.message.reply_text(
+            "Использование:\n/nick ТВОЙ_НИК"
+        )
+        return
+
+    game_nick = " ".join(context.args).strip()
+
+    if len(game_nick) > 32:
+        await update.message.reply_text(
+            "Ник слишком длинный. Максимум 32 символа."
+        )
+        return
+
+    with db() as conn:
+        conn.execute("""
+            UPDATE users
+            SET game_nick = ?
+            WHERE user_id = ?
+        """, (game_nick, user_id))
+
+    await update.message.reply_text(
+        f"Твой игровой ник сохранён: {game_nick}",
+        reply_markup=main_keyboard()
+    )
+
+
+# =========================
+# СОЗДАНИЕ ПАРЫ
+# =========================
+
+async def create_pair(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
     await query.answer()
 
-    selected = context.user_data.setdefault("selected", set())
+    user_id = query.from_user.id
 
-    if query.data.startswith("hour:"):
-        hour = int(query.data.split(":")[1])
+    existing = get_pair(user_id)
 
-        if hour in selected:
-            selected.remove(hour)
-        else:
-            selected.add(hour)
-
-        await query.edit_message_reply_markup(
-            reply_markup=create_keyboard(selected)
+    if existing and existing[3] is not None:
+        await query.message.reply_text(
+            "Ты уже состоишь в паре."
         )
+        return
 
-    elif query.data == "done":
-        if not selected:
-            await query.answer(
-                "Сначала выбери хотя бы один час!",
-                show_alert=True
+    code = secrets.token_hex(3).upper()
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO pairs (code, user1, user2)
+            VALUES (?, ?, NULL)
+        """, (code, user_id))
+
+    await query.message.reply_text(
+        f"Твой код приглашения:\n\n"
+        f"`{code}`\n\n"
+        f"Отправь его другу.\n"
+        f"Друг должен написать:\n"
+        f"/join {code}",
+        parse_mode="Markdown"
+    )
+
+
+# =========================
+# ПОДКЛЮЧЕНИЕ НАПАРНИКА
+# =========================
+
+async def join(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user_id = update.effective_user.id
+
+    register_user(update.effective_user)
+
+    if not context.args:
+        await update.message.reply_text(
+            "Использование:\n/join КОД"
+        )
+        return
+
+    code = context.args[0].upper()
+
+    existing = get_pair(user_id)
+
+    if existing:
+        await update.message.reply_text(
+            "Ты уже состоишь в паре или ожидаешь напарника."
+        )
+        return
+
+    with db() as conn:
+        pair = conn.execute("""
+            SELECT id, user1, user2
+            FROM pairs
+            WHERE code = ?
+        """, (code,)).fetchone()
+
+        if not pair:
+            await update.message.reply_text(
+                "Неверный код приглашения."
             )
             return
 
-        hours = sorted(selected)
-        result = ", ".join(f"{hour:02d}:00" for hour in hours)
+        pair_id, user1, user2 = pair
 
-        await query.edit_message_text(
-            "Твоё свободное время сегодня:\n\n"
-            f"{result}\n\n"
-            "Выбор сохранён. Теперь ждём напарника."
+        if user1 == user_id:
+            await update.message.reply_text(
+                "Нельзя подключиться к собственной паре."
+            )
+            return
+
+        if user2 is not None:
+            await update.message.reply_text(
+                "Этим кодом уже воспользовались."
+            )
+            return
+
+        conn.execute("""
+            UPDATE pairs
+            SET user2 = ?
+            WHERE id = ?
+        """, (user_id, pair_id))
+
+    await update.message.reply_text(
+        "Ты успешно подключился к напарнику!",
+        reply_markup=main_keyboard()
+    )
+
+    await context.bot.send_message(
+        chat_id=user1,
+        text="Твой напарник подключился! Теперь выберите свободное время."
+    )
+
+
+# =========================
+# ОТКРЫТИЕ РАСПИСАНИЯ
+# =========================
+
+async def show_schedule(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    hours, _ = get_schedule(query.from_user.id)
+
+    await query.message.reply_text(
+        "Выбери часы, когда ты свободен сегодня.\n\n"
+        "🟢 — свободен\n"
+        "⚪ — занят\n\n"
+        "Можно выбрать несколько часов.",
+        reply_markup=schedule_keyboard(hours)
+    )
+
+
+# =========================
+# ВЫБОР ЧАСОВ
+# =========================
+
+async def toggle_hour(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    hour = int(query.data.split(":")[1])
+
+    hours, _ = get_schedule(user_id)
+
+    if hour in hours:
+        hours.remove(hour)
+    else:
+        hours.append(hour)
+
+    hours.sort()
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO schedules (user_id, day, hours, done)
+            VALUES (?, ?, ?, 0)
+            ON CONFLICT(user_id, day)
+            DO UPDATE SET
+                hours = excluded.hours,
+                done = 0
+        """, (user_id, today(), json.dumps(hours)))
+
+    await query.edit_message_reply_markup(
+        reply_markup=schedule_keyboard(hours)
+    )
+
+
+# =========================
+# ПРОВЕРКА СОВПАДЕНИЙ
+# =========================
+
+async def check_match(
+    context: ContextTypes.DEFAULT_TYPE,
+    pair
+):
+    pair_id, code, user1, user2 = pair
+
+    hours1, done1 = get_schedule(user1)
+    hours2, done2 = get_schedule(user2)
+
+    if not done1 or not done2:
+        return
+
+    common = sorted(set(hours1) & set(hours2))
+
+    if not common:
+        await context.bot.send_message(
+            user1,
+            "Пока совпадений нет. Возможно, стоит изменить расписание."
         )
+        await context.bot.send_message(
+            user2,
+            "Пока совпадений нет. Возможно, стоит изменить расписание."
+        )
+        return
 
+    common_text = ", ".join(
+        f"{hour:02d}:00" for hour in common
+    )
+
+    hours_key = json.dumps(common)
+
+    with db() as conn:
+        result = conn.execute("""
+            INSERT OR IGNORE INTO notifications
+            (pair_id, day, hours)
+            VALUES (?, ?, ?)
+        """, (pair_id, today(), hours_key))
+
+        if result.rowcount == 0:
+            return
+
+    message = (
+        "🎮 Найдены совпадения!\n\n"
+        f"Вы оба свободны в следующие часы:\n"
+        f"{common_text}\n\n"
+        "Можете договориться об игре!"
+    )
+
+    await context.bot.send_message(user1, message)
+    await context.bot.send_message(user2, message)
+
+
+# =========================
+# ГОТОВО
+# =========================
+
+async def done(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+
+    hours, _ = get_schedule(user_id)
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO schedules (user_id, day, hours, done)
+            VALUES (?, ?, ?, 1)
+            ON CONFLICT(user_id, day)
+            DO UPDATE SET done = 1
+        """, (user_id, today(), json.dumps(hours)))
+
+    await query.message.reply_text(
+        "Твоё расписание сохранено!"
+    )
+
+    pair = get_pair(user_id)
+
+    if not pair or pair[3] is None:
+        await query.message.reply_text(
+            "Теперь подключи напарника, чтобы найти совпадения."
+        )
+        return
+
+    await check_match(context, pair)
+
+
+# =========================
+# ПРОФИЛЬ
+# =========================
+
+async def profile(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    game_nick = get_nick(user_id)
+    pair = get_pair(user_id)
+
+    partner_text = "Нет напарника"
+
+    if pair and pair[3] is not None:
+        partner_id = pair[3] if pair[2] == user_id else pair[2]
+        partner_nick = get_nick(partner_id)
+
+        partner_text = partner_nick or "Подключён"
+
+    await query.message.reply_text(
+        f"Твой профиль\n\n"
+        f"Игровой ник: {game_nick or 'Не указан'}\n"
+        f"Напарник: {partner_text}"
+    )
+
+
+# =========================
+# ПОМОЩЬ
+# =========================
+
+async def help_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    text = (
+        "Команды бота:\n\n"
+        "/start — главное меню\n"
+        "/nick ИМЯ — игровой ник\n"
+        "/join КОД — подключить напарника\n\n"
+        "Как пользоваться:\n"
+        "1. Создай код пары.\n"
+        "2. Отправь код другу.\n"
+        "3. Друг вводит код через /join.\n"
+        "4. Оба выбираете свободные часы.\n"
+        "5. Нажимаете «Готово».\n"
+        "6. Бот ищет совпадения."
+    )
+
+    await update.message.reply_text(text)
+
+
+async def help_button(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    await query.message.reply_text(
+        "Используй /help, чтобы посмотреть инструкции."
+    )
+
+
+# =========================
+# ЗАПУСК
+# =========================
 
 def main():
-    app = Application.builder().token(TOKEN).build()
+    init_db()
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_handler(CommandHandler("nick", nick))
+    app.add_handler(CommandHandler("join", join))
+    app.add_handler(CommandHandler("help", help_command))
 
-    print("Бот запущен!")
+    app.add_handler(
+        CallbackQueryHandler(
+            show_schedule,
+            pattern="^schedule$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            create_pair,
+            pattern="^create_pair$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            toggle_hour,
+            pattern="^hour:"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            done,
+            pattern="^done$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            profile,
+            pattern="^profile$"
+        )
+    )
+
+    app.add_handler(
+        CallbackQueryHandler(
+            help_button,
+            pattern="^help$"
+        )
+    )
+
+    print("Standoff 2 Team Bot запущен!")
+
     app.run_polling()
 
 
-if name == "main":
+if __name__ == "__main__":
     main()
