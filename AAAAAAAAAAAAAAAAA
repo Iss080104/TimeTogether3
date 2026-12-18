@@ -20,7 +20,7 @@ from telegram.ext import (
 # НАСТРОЙКИ
 # =========================
 
-BOT_TOKEN = "ВСТАВЬ_СЮДА_ТОКЕН_БОТА"
+BOT_TOKEN = "8815579303:AAFWTT9wDFALM_olLR36Jm62c8RPPYGbj2g"
 
 DB_NAME = "standoff_bot.db"
 
